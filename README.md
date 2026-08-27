@@ -79,3 +79,134 @@
 - Kafka akan melakukan proses hashing terhadap key tersebut, sehingga key yang sama akan selalu diarahkan ke partition yang sama.
 - Dengan adanya key ini, urutan (ordering) data yang saling berkaitan dapat tetap terjaga karena seluruh event dengan key yang sama diproses pada partition yang sama.
 - Misalnya pada aplikasi e-commerce, semua event dengan `order_id = ORD-123` seperti `OrderCreated`, `PaymentSuccess`, dan `OrderCompleted` akan selalu masuk ke partition yang sama. Dengan begitu consumer akan memproses event tersebut sesuai urutan pengirimannya dan tidak tertukar dengan order lain.
+
+## 12. Error Handling in Kafka
+Kafka mendukung beberapa pola penanganan kesalahan.
+
+### fail fast 
+
+Konsep: Kalau ada error saat memproses message, stop total — consumer berhenti konsumsi (tidak mark offset, tidak lanjut ke message berikutnya). Cocok untuk kasus di mana strict ordering wajib, atau error menandakan kondisi yang tidak boleh dilewati begitu saja (misal data korup yang bisa merusak state downstream).
+
+Trade-off: Satu message bermasalah bisa bikin seluruh partition macet total sampai ada intervensi manual (fix bug, skip offset manual, dsb).
+
+```bash
+func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for {
+		select {
+		case message, ok := <-claim.Messages():
+			if !ok {
+				return nil
+			}
+
+			if err := h.Handler(message); err != nil {
+				log.Error().
+					Err(err).
+					Int32("partition", message.Partition).
+					Int64("offset", message.Offset).
+					Msg("Fatal error processing message, stopping consumer")
+
+				// tidak mark offset, langsung return error
+				// -> consumer group akan trigger rebalance/restart
+				// -> saat restart, message ini akan diproses ulang dari offset yang sama
+				return err
+			}
+
+			session.MarkMessage(message, "")
+
+		case <-session.Context().Done():
+			return nil
+		}
+	}
+}
+```
+
+Catatan: return error dari ConsumeClaim akan membuat Sarama keluar dari claim tersebut. Biasanya dikombinasikan dengan logic di ConsumeTopic supaya consumerGroup.Consume() tidak langsung retry infinite loop tanpa jeda (circuit breaker / alerting supaya ada yang notice & fix manual).
+
+### silence ignore
+
+Konsep: Error di-log (atau bahkan tidak sama sekali), tapi consumer tetap lanjut ke message berikutnya seolah-olah tidak terjadi apa-apa. Ini sebenarnya pola yang paling berisiko, tapi kadang dipakai untuk kasus di mana data yang gagal memang tidak kritikal (misal event analytics/tracking yang boleh drop sesekali) dan availability lebih penting daripada completeness.
+
+```bash
+func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for {
+		select {
+		case message, ok := <-claim.Messages():
+			if !ok {
+				return nil
+			}
+
+			if err := h.Handler(message); err != nil {
+				// hanya log level Warn/Debug, tidak dianggap kegagalan sistem
+				log.Warn().
+					Err(err).
+					Int32("partition", message.Partition).
+					Int64("offset", message.Offset).
+					Msg("Ignoring message processing error")
+			}
+
+			// tetap mark, offset lanjut, data yang gagal hilang permanen
+			session.MarkMessage(message, "")
+
+		case <-session.Context().Done():
+			return nil
+		}
+	}
+}
+```
+
+Ini persis kondisi kode di website-toko-sayur (tanpa retry) — cocok dipakai sadar dan sengaja, bukan karena lupa handle. Kalau dipakai untuk data penting (transaksi, payment, dsb), ini jadi bug, bukan design choice.
+
+### dead letter queues
+
+Konsep: Kalau gagal (setelah retry opsional), message tidak dibuang, tapi dikirim ke topic lain (topic.dlq) lengkap dengan metadata error-nya, lalu tetap mark offset supaya consumer lanjut jalan. Message yang gagal bisa diproses ulang nanti secara manual/otomatis dari topic DLQ tanpa mengganggu throughput consumer utama. Ini pola paling balance antara availability dan no data loss.
+
+```bash
+func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for {
+		select {
+		case message, ok := <-claim.Messages():
+			if !ok {
+				return nil
+			}
+
+			if err := h.Handler(message); err != nil {
+				log.Error().
+					Err(err).
+					Int32("partition", message.Partition).
+					Int64("offset", message.Offset).
+					Msg("Failed to process message, sending to DLQ")
+
+				if dlqErr := h.sendToDLQ(message, err); dlqErr != nil {
+					// kalau DLQ pun gagal, ini baru benar-benar darurat
+					log.Error().Err(dlqErr).Msg("Failed to send message to DLQ")
+				}
+			}
+
+			// tetap lanjut, karena message sudah "diamankan" di DLQ
+			session.MarkMessage(message, "")
+
+		case <-session.Context().Done():
+			return nil
+		}
+	}
+}
+
+func (h *ConsumerGroupHandler) sendToDLQ(message *sarama.ConsumerMessage, procErr error) error {
+	dlqMessage := &sarama.ProducerMessage{
+		Topic: message.Topic + ".dlq",
+		Key:   sarama.ByteEncoder(message.Key),
+		Value: sarama.ByteEncoder(message.Value),
+		Headers: []sarama.RecordHeader{
+			{Key: []byte("error"), Value: []byte(procErr.Error())},
+			{Key: []byte("original_topic"), Value: []byte(message.Topic)},
+			{Key: []byte("original_partition"), Value: []byte(fmt.Sprintf("%d", message.Partition))},
+			{Key: []byte("original_offset"), Value: []byte(fmt.Sprintf("%d", message.Offset))},
+		},
+	}
+
+	_, _, err := h.DLQProducer.SendMessage(dlqMessage)
+	return err
+}
+```
+
+DLQProducer di sini adalah sarama.SyncProducer terpisah yang di-inject ke ConsumerGroupHandler saat inisialisasi.
